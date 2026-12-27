@@ -1,6 +1,47 @@
 # yBOLD Accountant migration on Ethereum
 
-VaultV3 3.0.4 rounds the fee up to shares at the pre-report price. With 80 BOLD backing 100 yBOLD, a 40 BOLD gain leaves 20 BOLD of profit after recovery. The new Accountant returns 16 BOLD, which mints 20 shares. With profit locking disabled, the vault ends at 120 BOLD backing 120 yBOLD. At other prices the Accountant rounds the fee down to keep the minted shares within the surplus. A partial recovery still blocks deposits.
+**Rollout status** — The replacement and migration tests are ready for review. The deployment address is still unset in the RoboWoofy template. Deploying the contract leaves yBOLD on its original Accountant until the timelock executes the switch.
+
+## What changed
+
+| Component | Change |
+| --- | --- |
+| [Accountant](../src/periphery/Accountant.sol) | Restores the 1:1 backing shortfall before charging fees. Converts the remaining profit to a fee at the pre-report price, rounding down. |
+| [YBoldAccountant](../src/periphery/YBoldAccountant.sol) | Registers mainnet yBOLD in the constructor. Adds permissionless `forwardFees()` with a fixed token and recipient. |
+| [Foundry deployment](DeployYBoldAccountant.s.sol) | Deploys one contract and validates its bytecode, configuration, reward route and vault assumptions. |
+| [RoboWoofy template](robowoofy/ybold_accountant.py) | Schedules and executes the same one-call timelock batch from the yChad Safe in two separate transactions. |
+| [Fee tests](../src/test/AccountantPps.t.sol) and [migration tests](../src/test/AccountantMigration.t.sol) | Cover rounding, repeated reports, health checks, migration during a loss, reward collection, the timelock and rollback. |
+
+VaultV3, the deposit guard, the strategies and st-yBOLD stay in place. Holders keep their shares and do not need to migrate.
+
+## Why deposits can stay blocked
+
+Start with 100 BOLD backing 100 yBOLD. A reported 20 BOLD loss drops the price per share (PPS) to 0.80. On a subsequent 40 BOLD gain, the first 20 BOLD restores the missing backing. The remaining 20 BOLD can fund rewards.
+
+| After the gain report | Original Accountant | Replacement |
+| --- | ---: | ---: |
+| Fee returned to VaultV3 | 20 BOLD | 16 BOLD |
+| Fee shares minted at 0.80 PPS | 25 yBOLD | 20 yBOLD |
+| Assets / supply | 120 / 125 | 120 / 120 |
+| PPS | 0.96 | 1.00 |
+| Deposits | Blocked | Open |
+
+[VaultV3 3.0.4](https://github.com/yearn/yearn-vaults-v3/blob/104a2b233bc6d43ba40720d68355b04d2dc31795/contracts/VaultV3.vy#L1191-L1202) rounds up when converting fees to shares at the pre-report price. With profit locking disabled and no protocol fee, the replacement returns a 16 BOLD fee in this example. The 20 shares minted are worth 20 BOLD after the report.
+
+- When assets are below supply, the shortfall is `supply - assets`. A gain up to and including that amount incurs zero fees. A partial recovery keeps deposits blocked. An exact recovery restores parity.
+- For a larger gain, the fee is `floor((gain - shortfall) × assets / supply)`. Rounding down ensures the vault mints at most the surplus in share units. Any rounding remainder stays with holders.
+- When assets already cover supply, the Accountant continues to return the full gain as the fee. Existing gain and loss health checks still apply.
+
+## Migration plan
+
+| Step | Responsible party | Completion check |
+| --- | --- | --- |
+| 1. Rehearse | Reviewer | Fork tests pass and the deployment dry run contains only one contract creation. |
+| 2. Deploy | Deployer | Record the receipt, verified address and runtime hash. The original Accountant remains active. |
+| 3. Schedule | yChad Safe via RoboWoofy | Record the timelock operation ID and on-chain ready time. |
+| 4. Prepare rewards | Keeper operator and SMS | Confirm forwarding runs before st-yBOLD reports and review outstanding health check overrides. |
+| 5. Execute | yChad Safe via RoboWoofy | The same operation is ready, executes successfully and yBOLD points to the replacement. |
+| 6. Verify | Keeper operator | Confirm the first fee distribution, then check deposits after full recovery. |
 
 ## Rehearse
 
@@ -8,11 +49,13 @@ Use the repository's pinned submodules, Foundry and an Ethereum archive RPC in `
 
 ```sh
 forge test --match-contract AccountantPpsTest --fuzz-runs 2048
-forge test --match-contract AccountantMigrationTest -vv
+forge test --match-contract AccountantMigrationTest --fuzz-runs 2048 -vv
 forge script script/DeployYBoldAccountant.s.sol:DeployYBoldAccountant --rpc-url "$ETH_RPC_URL"
 ```
 
-The tests fork block 26,720,360 and control the strategy valuation for each report. The script checks current mainnet state. Stop if any check fails and review changes to roles, fee settings, profit locking, the deposit guard or reward routing.
+The fee tests run locally. The migration tests fork block 26,720,360 and control the strategy valuation for each report. They exercise the deployed vault, deposit guard, timelock and Staker, including an early execution attempt and a successful user deposit after recovery. The deployment script checks current mainnet state. Stop if any check fails and review changes to roles, fee settings, profit locking, the deposit guard or reward routing.
+
+The two suites contain 16 tests, including four fuzz tests (8,192 cases with the commands above). The Python flow was rehearsed on a local Anvil fork with Web3 adapters and signing disabled. Run both RoboWoofy dry runs in the multisig repository before proposing the corresponding transactions.
 
 ## Deploy with Foundry
 
@@ -45,10 +88,17 @@ On Ethereum the yChad Safe (`0xFEB4acf3df3cDEA7399794D0869ef76A6EfAff52`) can sc
 
 6. After execution, confirm `vault.accountant()` points to the replacement. Keep the original Accountant (`0x53acEBB9470Cfc9D231075154f5dcF1586A4c6fa`) registered with st-yBOLD as its recipient.
 
-## Verify and monitor
+## Keeper changes and monitoring
+
+[st-yBOLD](../src/Staker.sol) stores the original Accountant address immutably. Keep yBOLD registered on the original Accountant to simplify rollback. Its `distribute()` function works independently of that registration. After the switch, VaultV3 calls only the replacement's `report()`.
+
+1. Process the strategy reports on yBOLD. VaultV3 mints fee shares to the replacement.
+2. Call `forwardFees()` on the replacement. It transfers the entire yBOLD balance to the original Accountant. Anyone can trigger this step, including when the balance is zero.
+3. Have the authorized keeper call `report()` on st-yBOLD. It collects both the forwarded shares and any rewards that were already pending. If forwarding was missed, run it before the next report.
+
+### Post-migration checks
 
 - The switch itself changes no balances. After full recovery, check `pricePerShare() >= 1e18` and `maxDeposit(receiver) > 0` for a valid receiver. Keep the deposit guard enabled throughout.
-- Anyone can call `forwardFees()`. It sends the entire yBOLD balance to the original Accountant and does nothing on a zero balance. The authorized st-yBOLD keeper then calls `report()` to collect both old and new rewards. If forwarding is missed, submit it before the next report.
 - Confirm the replacement balance clears after forwarding and the original balance clears after collection. Check st-yBOLD's yBOLD balance increased accordingly, allowing for any intervening transfers.
 
 ## Rollback
