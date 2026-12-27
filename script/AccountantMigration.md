@@ -9,24 +9,41 @@ Use the repository's pinned submodules, Foundry and an Ethereum archive RPC in `
 ```sh
 forge test --match-contract AccountantPpsTest --fuzz-runs 2048
 forge test --match-contract AccountantMigrationTest -vv
-forge script script/MigrateAccountant.s.sol:MigrateAccountant --rpc-url "$ETH_RPC_URL"
+forge script script/DeployYBoldAccountant.s.sol:DeployYBoldAccountant --rpc-url "$ETH_RPC_URL"
 ```
 
 The tests fork block 26,720,360 and control the strategy valuation for each report. The script checks current mainnet state. Stop if any check fails and review changes to roles, fee settings, profit locking, the deposit guard or reward routing.
 
-## Deploy and switch
+## Deploy with Foundry
 
-1. Set up the keeper to call `forwardFees()` on the replacement after yBOLD reports and before each st-yBOLD report. Confirm this step can run even when the original Accountant has a zero balance.
-2. Run the deployment script with the approved wallet and `--broadcast --verify` once reviewed. It broadcasts one contract creation. The constructor registers yBOLD, sets SMS as fee manager and fixes the original Accountant as recipient. The existing factory deploys the old code and cannot perform this migration.
-3. Verify the deployed source and address against the receipt. Set `NEW_ACCOUNTANT` to that address. Rebuild the governance call using the same compiler settings and source revision.
+1. Review the rehearsal, then run the deployment script with the approved deployer and `--broadcast --verify`. The only broadcast transaction creates `YBoldAccountant`. The constructor registers yBOLD, sets SMS as fee manager, fixes the original Accountant as recipient, and sets max gain to 0 and max loss to 10,000 bps. No separate setup transaction is needed. Deployment leaves the vault unchanged.
+2. Take `NEW_ACCOUNTANT` from the confirmed receipt. Verify the source and compare the runtime code hash to the reviewed build. A simulated address is only a prediction. Recheck the deployment with the same source and compiler settings.
 
 ```sh
-forge script script/MigrateAccountant.s.sol:MigrateAccountant \
-  --sig 'prepare(address)' "$NEW_ACCOUNTANT" --rpc-url "$ETH_RPC_URL"
+forge script script/DeployYBoldAccountant.s.sol:DeployYBoldAccountant \
+  --sig 'validate(address)' "$NEW_ACCOUNTANT" --rpc-url "$ETH_RPC_URL"
 ```
 
-4. Review the returned calldata for `set_accountant(NEW_ACCOUNTANT)` with zero ETH. Governance (`0x88Ba032be87d5EF1fbE87336B7090767F367BF73`) submits it to yBOLD (`0x9F4330700a36B29952869fac9b33f45EEdd8A3d8`). Use the actual deployed address. A dry run alone only predicts an address.
-5. Confirm `vault.accountant()` points to the replacement. Keep the original Accountant (`0x53acEBB9470Cfc9D231075154f5dcF1586A4c6fa`) registered and its fee recipient set to st-yBOLD. Coordinate any pending one-time health check overrides with SMS, as they do not carry over.
+## Switch with RoboWoofy
+
+On Ethereum the yChad Safe (`0xFEB4acf3df3cDEA7399794D0869ef76A6EfAff52`) can schedule and execute operations on Yearn's timelock (`0x88Ba032be87d5EF1fbE87336B7090767F367BF73`). The timelock holds the vault's `ACCOUNTANT_MANAGER` role. Each Safe transaction targets the timelock. Its batch contains one zero-ETH call to yBOLD, `set_accountant(NEW_ACCOUNTANT)`.
+
+1. In a reviewed `chief-multisig-officer` PR, place [the Python module](robowoofy/ybold_accountant.py) in `scripts/ybold_accountant.py`. Replace the zero address with the verified deployment. Check the pinned runtime hash against the reviewed artifact. Recheck any differences before proceeding.
+2. Dry-run the scheduling function with the comment below. The existing `create_timelock_batch` helper reads the delay, schedules the operation, simulates execution on a fork snapshot and reverts the snapshot. Check the target, payload, zero value, zero predecessor, zero salt and operation ID.
+
+```text
+/robowoofy file=ybold_accountant fn=schedule_ybold_accountant network=eth send=false
+```
+
+3. After review, use the normal RoboWoofy proposal process. Record the operation ID and ready timestamp after the Safe executes the scheduling transaction on-chain. The delay was seven days at block 26,720,614. The clock starts when the scheduling transaction is mined.
+4. Before execution, enable the keeper's `forwardFees()` step even when the original Accountant has a zero balance. Confirm SMS has no outstanding one-time health check overrides to recreate. Re-run the deployment validation. Use the same reviewed Python module and address for the execution PR.
+5. Once the operation is ready, dry-run the execution function below. Compare its operation ID to the schedule, review and propose through RoboWoofy. If any configuration has changed, stop and review before signing.
+
+```text
+/robowoofy file=ybold_accountant fn=execute_ybold_accountant network=eth send=false
+```
+
+6. After execution, confirm `vault.accountant()` points to the replacement. Keep the original Accountant (`0x53acEBB9470Cfc9D231075154f5dcF1586A4c6fa`) registered with st-yBOLD as its recipient.
 
 ## Verify and monitor
 
@@ -36,4 +53,4 @@ forge script script/MigrateAccountant.s.sol:MigrateAccountant \
 
 ## Rollback
 
-If necessary, governance can call `set_accountant(0x53acEBB9470Cfc9D231075154f5dcF1586A4c6fa)` on yBOLD after checking the original configuration. Forward any remaining replacement balance and collect it with st-yBOLD. This restores the previous fee behavior, including the recovery issue. It cannot reverse shares already minted.
+A rollback also requires a new timelock schedule and delayed execution. After verifying the original configuration, prepare a separate reviewed batch for `set_accountant(0x53acEBB9470Cfc9D231075154f5dcF1586A4c6fa)` on yBOLD. Forward any remaining replacement balance and collect it with st-yBOLD. This restores the previous fee behavior, including the recovery issue. It cannot reverse shares already minted.

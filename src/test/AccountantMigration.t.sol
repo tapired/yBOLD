@@ -6,13 +6,36 @@ import {IERC4626} from "@openzeppelin/contracts/interfaces/IERC4626.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IVault} from "@yearn-vaults/interfaces/IVault.sol";
 import {ITokenizedStrategy} from "@tokenized-strategy/interfaces/ITokenizedStrategy.sol";
-import {MigrateAccountant} from "../../script/MigrateAccountant.s.sol";
+import {DeployYBoldAccountant} from "../../script/DeployYBoldAccountant.s.sol";
 import {Accountant} from "../periphery/Accountant.sol";
 import {YBoldAccountant} from "../periphery/YBoldAccountant.sol";
 
+interface IYearnTimelock {
+
+    function getMinDelay() external view returns (uint256);
+    function scheduleBatch(
+        address[] calldata,
+        uint256[] calldata,
+        bytes[] calldata,
+        bytes32,
+        bytes32,
+        uint256
+    ) external;
+    function executeBatch(
+        address[] calldata,
+        uint256[] calldata,
+        bytes[] calldata,
+        bytes32,
+        bytes32
+    ) external;
+
+}
+
 contract AccountantMigrationTest is Test {
 
-    MigrateAccountant internal migration;
+    address internal constant YCHAD = 0xFEB4acf3df3cDEA7399794D0869ef76A6EfAff52;
+
+    DeployYBoldAccountant internal deployment;
     IVault internal vault;
     Accountant internal legacy;
     ITokenizedStrategy internal staker;
@@ -22,10 +45,10 @@ contract AccountantMigrationTest is Test {
 
     function setUp() public {
         vm.createSelectFork(vm.envString("ETH_RPC_URL"), 26_720_360);
-        migration = new MigrateAccountant();
-        vault = migration.VAULT();
-        legacy = migration.LEGACY();
-        staker = ITokenizedStrategy(migration.STAKER());
+        deployment = new DeployYBoldAccountant();
+        vault = deployment.VAULT();
+        legacy = deployment.LEGACY();
+        staker = ITokenizedStrategy(deployment.STAKER());
         strategy = IERC4626(vault.default_queue(0));
         assertEq(vault.totalAssets(), vault.totalSupply());
         assertGt(vault.strategies(address(strategy)).current_debt, 1_000 ether);
@@ -49,14 +72,34 @@ contract AccountantMigrationTest is Test {
     }
 
     function _migrate() internal returns (YBoldAccountant next) {
-        next = migration.run();
+        next = deployment.run();
         assertEq(vault.accountant(), address(legacy));
-        bytes memory data = migration.prepare(next);
-        assertEq(data, abi.encodeCall(IVault.set_accountant, (address(next))));
-        vm.prank(migration.GOVERNANCE());
-        (bool success,) = address(vault).call(data);
-        assertTrue(success);
-        assertEq(vault.accountant(), address(next));
+        _switchThroughTimelock(address(next));
+    }
+
+    // Mirror chief-multisig-officer's create_timelock_batch with one call, zero predecessor and salt.
+    function _switchThroughTimelock(
+        address target
+    ) internal {
+        IYearnTimelock timelock = IYearnTimelock(deployment.TIMELOCK());
+        uint256 delay = timelock.getMinDelay();
+        assertEq(delay, 7 days);
+        address previous = vault.accountant();
+        address[] memory targets = new address[](1);
+        targets[0] = address(vault);
+        uint256[] memory values = new uint256[](1);
+        bytes[] memory payloads = new bytes[](1);
+        payloads[0] = abi.encodeCall(IVault.set_accountant, (target));
+
+        vm.startPrank(YCHAD);
+        timelock.scheduleBatch(targets, values, payloads, 0, 0, delay);
+        assertEq(vault.accountant(), previous);
+        vm.expectRevert();
+        timelock.executeBatch(targets, values, payloads, 0, 0);
+        vm.warp(block.timestamp + delay + 1);
+        timelock.executeBatch(targets, values, payloads, 0, 0);
+        vm.stopPrank();
+        assertEq(vault.accountant(), target);
     }
 
     function test_legacyLeavesDepositsBlocked() public {
@@ -134,7 +177,7 @@ contract AccountantMigrationTest is Test {
     }
 
     function test_fixedRouteAndPermissions() public {
-        YBoldAccountant next = migration.run();
+        YBoldAccountant next = deployment.run();
         vm.prank(next.SMS());
         vm.expectRevert("fixed recipient");
         next.setFeeRecipient(USER);
@@ -143,27 +186,26 @@ contract AccountantMigrationTest is Test {
         vm.expectRevert("vault not added");
         next.report(address(vault), 1 ether, 0);
         vm.expectRevert("not allowed");
-        vm.prank(USER);
+        vm.prank(YCHAD);
         vault.set_accountant(address(next));
     }
 
     function test_rejectStaleMigration() public {
         YBoldAccountant next = _migrate();
         vm.expectRevert("unexpected accountant");
-        migration.prepare(next);
+        deployment.validate(next);
     }
 
     function test_rejectWrongBytecode() public {
         vm.expectRevert("unexpected code");
-        migration.prepare(YBoldAccountant(address(legacy)));
+        deployment.validate(YBoldAccountant(address(legacy)));
     }
 
     function test_rollbackWithPendingFees() public {
         YBoldAccountant next = _migrate();
         uint256 pending = vault.balanceOf(address(legacy));
         _report(5 ether, 0);
-        vm.prank(migration.GOVERNANCE());
-        vault.set_accountant(address(legacy));
+        _switchThroughTimelock(address(legacy));
         next.forwardFees();
         _report(2 ether, 0);
         assertEq(vault.balanceOf(address(next)), 0);
@@ -171,11 +213,11 @@ contract AccountantMigrationTest is Test {
     }
 
     function test_rejectConfigurationDrift() public {
-        YBoldAccountant next = migration.run();
+        YBoldAccountant next = deployment.run();
         vm.prank(next.SMS());
         next.setCustomConfig(address(vault), 100, 500);
         vm.expectRevert("health checks");
-        migration.prepare(next);
+        deployment.validate(next);
     }
 
 }

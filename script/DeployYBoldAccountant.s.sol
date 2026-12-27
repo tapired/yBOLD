@@ -10,13 +10,13 @@ import {Accountant} from "../src/periphery/Accountant.sol";
 import {YBoldAccountant} from "../src/periphery/YBoldAccountant.sol";
 import {LV2SPStakerStrategy} from "../src/Staker.sol";
 
-/// @notice Broadcasts only the deployment. Governance submits the printed vault call separately.
-contract MigrateAccountant is Script {
+/// @notice Deploy and validate the replacement. RoboWoofy handles both timelock transactions.
+contract DeployYBoldAccountant is Script {
 
     IVault public constant VAULT = IVault(0x9F4330700a36B29952869fac9b33f45EEdd8A3d8);
     Accountant public constant LEGACY = Accountant(0x53acEBB9470Cfc9D231075154f5dcF1586A4c6fa);
     address public constant STAKER = 0x23346B04a7f55b8760E5860AA5A77383D63491cD;
-    address public constant GOVERNANCE = 0x88Ba032be87d5EF1fbE87336B7090767F367BF73;
+    address public constant TIMELOCK = 0x88Ba032be87d5EF1fbE87336B7090767F367BF73;
     address public constant LIMIT_MODULE = 0x746C238E34a6dBFE1d35d50471467Bd7Bf898f62;
 
     function run() external returns (YBoldAccountant next) {
@@ -24,13 +24,15 @@ contract MigrateAccountant is Script {
         vm.broadcast();
         next = new YBoldAccountant();
         console2.log("New Accountant", address(next));
-        prepare(next);
+        validate(next);
+        console2.log("Runtime code hash");
+        console2.logBytes32(address(next).codehash);
     }
 
-    /// @notice Repeat against the deployed address immediately before the governance switch.
-    function prepare(
+    /// @notice Read-only deployment checks. Repeat with the address from the confirmed receipt.
+    function validate(
         YBoldAccountant next
-    ) public view returns (bytes memory data) {
+    ) public view {
         _checkVault();
         require(address(next).codehash == keccak256(type(YBoldAccountant).runtimeCode), "unexpected code");
         require(next.vaults(address(VAULT)), "vault not added");
@@ -40,17 +42,12 @@ contract MigrateAccountant is Script {
         Accountant.Fee memory oldConfig = LEGACY.getVaultConfig(address(VAULT));
         Accountant.Fee memory newConfig = next.getVaultConfig(address(VAULT));
         require(oldConfig.maxGain == newConfig.maxGain && oldConfig.maxLoss == newConfig.maxLoss, "health checks");
-
-        data = abi.encodeCall(IVault.set_accountant, (address(next)));
-        console2.log("Governance", GOVERNANCE);
-        console2.log("Target", address(VAULT));
-        console2.logBytes(data);
     }
 
     function _checkVault() internal view {
         require(block.chainid == 1, "not mainnet");
         require(VAULT.accountant() == address(LEGACY), "unexpected accountant");
-        require(VAULT.roles(GOVERNANCE) & Roles.ACCOUNTANT_MANAGER != 0, "missing role");
+        require(VAULT.roles(TIMELOCK) & Roles.ACCOUNTANT_MANAGER != 0, "missing role");
         require(VAULT.profitMaxUnlockTime() == 0 && VAULT.balanceOf(address(VAULT)) == 0, "profit locking");
         require(VAULT.deposit_limit_module() == LIMIT_MODULE, "deposit limit module");
         require(address(LV2SPStakerStrategy(STAKER).ACCOUNTANT()) == address(LEGACY), "staker accountant");
